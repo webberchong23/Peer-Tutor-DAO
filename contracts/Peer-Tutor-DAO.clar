@@ -8,6 +8,14 @@
 (define-constant err-insufficient-funds (err u106))
 (define-constant err-already-registered (err u107))
 
+(define-constant badge-first-session u1)
+(define-constant badge-veteran-tutor u2) 
+(define-constant badge-elite-rating u3)
+(define-constant badge-session-master u4)
+(define-constant badge-top-earner u5)
+
+(define-constant err-badge-not-found (err u200))
+
 (define-data-var next-session-id uint u1)
 (define-data-var platform-fee uint u500)
 
@@ -236,5 +244,76 @@
       (merge tutor-data { active: (not (get active tutor-data)) })
     )
     (ok (not (get active tutor-data)))
+  )
+)
+
+(define-map tutor-badges principal (list 10 uint))
+(define-map badge-metadata uint { name: (string-ascii 30), description: (string-ascii 100), requirement: uint })
+
+(define-data-var badges-initialized bool false)
+
+(define-private (initialize-badges)
+  (begin
+    (map-set badge-metadata badge-first-session { name: "First Steps", description: "Completed your first tutoring session", requirement: u1 })
+    (map-set badge-metadata badge-veteran-tutor { name: "Veteran Tutor", description: "Completed 25+ tutoring sessions", requirement: u25 })
+    (map-set badge-metadata badge-elite-rating { name: "Elite Rating", description: "Maintained 8500+ average rating", requirement: u8500 })
+    (map-set badge-metadata badge-session-master { name: "Session Master", description: "Completed 100+ tutoring sessions", requirement: u100 })
+    (map-set badge-metadata badge-top-earner { name: "Top Earner", description: "Earned 1,000,000+ STX total", requirement: u1000000 })
+    (var-set badges-initialized true)
+  )
+)
+
+(define-read-only (get-tutor-badges (tutor principal))
+  (default-to (list) (map-get? tutor-badges tutor))
+)
+
+(define-read-only (get-badge-info (badge-id uint))
+  (map-get? badge-metadata badge-id)
+)
+
+(define-read-only (has-badge (tutor principal) (badge-id uint))
+  (is-some (index-of (get-tutor-badges tutor) badge-id))
+)
+
+(define-private (award-badge (tutor principal) (badge-id uint))
+  (let
+    (
+      (current-badges (get-tutor-badges tutor))
+    )
+    (if (has-badge tutor badge-id)
+      false
+      (begin
+        (map-set tutor-badges tutor (unwrap-panic (as-max-len? (append current-badges badge-id) u10)))
+        true
+      )
+    )
+  )
+)
+
+(define-private (check-and-award-badges (tutor principal))
+  (let
+    (
+      (tutor-data (unwrap-panic (map-get? tutors tutor)))
+      (total-sessions (get total-sessions tutor-data))
+      (rating (get rating tutor-data))
+      (earnings (get earnings tutor-data))
+    )
+    (begin
+      (if (not (var-get badges-initialized)) (initialize-badges) true)
+      (if (>= total-sessions u1) (award-badge tutor badge-first-session) false)
+      (if (>= total-sessions u25) (award-badge tutor badge-veteran-tutor) false)
+      (if (>= rating u8500) (award-badge tutor badge-elite-rating) false)
+      (if (>= total-sessions u100) (award-badge tutor badge-session-master) false)
+      (if (>= earnings u1000000) (award-badge tutor badge-top-earner) false)
+      true
+    )
+  )
+)
+
+(define-public (update-badges (tutor principal))
+  (begin
+    (asserts! (is-some (map-get? tutors tutor)) err-not-found)
+    (check-and-award-badges tutor)
+    (ok (get-tutor-badges tutor))
   )
 )
