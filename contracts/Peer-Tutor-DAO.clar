@@ -14,6 +14,12 @@
 (define-constant badge-session-master u4)
 (define-constant badge-top-earner u5)
 
+(define-constant err-slot-taken (err u300))
+(define-constant err-invalid-time-slot (err u301))
+(define-constant err-slot-not-found (err u302))
+
+(define-data-var next-slot-id uint u1)
+
 (define-constant err-badge-not-found (err u200))
 
 (define-data-var next-session-id uint u1)
@@ -315,5 +321,85 @@
     (asserts! (is-some (map-get? tutors tutor)) err-not-found)
     (check-and-award-badges tutor)
     (ok (get-tutor-badges tutor))
+  )
+)
+
+
+(define-map availability-slots uint
+  {
+    tutor: principal,
+    start-block: uint,
+    duration-hours: uint,
+    reserved: bool,
+    student: (optional principal)
+  }
+)
+
+(define-map tutor-availability principal (list 50 uint))
+
+(define-read-only (get-availability-slot (slot-id uint))
+  (map-get? availability-slots slot-id)
+)
+
+(define-read-only (get-tutor-slots (tutor principal))
+  (default-to (list) (map-get? tutor-availability tutor))
+)
+
+(define-public (create-availability (start-block uint) (duration-hours uint))
+  (let
+    (
+      (slot-id (var-get next-slot-id))
+      (tutor-data (unwrap! (map-get? tutors tx-sender) err-not-found))
+      (current-slots (get-tutor-slots tx-sender))
+    )
+    (asserts! (get active tutor-data) err-unauthorized)
+    (asserts! (> start-block stacks-block-height) err-invalid-time-slot)
+    (asserts! (and (> duration-hours u0) (<= duration-hours u8)) err-invalid-amount)
+    (map-set availability-slots slot-id
+      {
+        tutor: tx-sender,
+        start-block: start-block,
+        duration-hours: duration-hours,
+        reserved: false,
+        student: none
+      }
+    )
+    (map-set tutor-availability tx-sender 
+      (unwrap-panic (as-max-len? (append current-slots slot-id) u50))
+    )
+    (var-set next-slot-id (+ slot-id u1))
+    (ok slot-id)
+  )
+)
+
+(define-public (book-slot (slot-id uint))
+  (let
+    (
+      (slot-data (unwrap! (map-get? availability-slots slot-id) err-slot-not-found))
+      (tutor-data (unwrap! (map-get? tutors (get tutor slot-data)) err-not-found))
+      (student-balance (get-student-balance tx-sender))
+      (required-balance (* (get hourly-rate tutor-data) (get duration-hours slot-data)))
+    )
+    (asserts! (not (get reserved slot-data)) err-slot-taken)
+    (asserts! (> (get start-block slot-data) stacks-block-height) err-invalid-time-slot)
+    (asserts! (>= student-balance required-balance) err-insufficient-funds)
+    (map-set availability-slots slot-id
+      (merge slot-data { reserved: true, student: (some tx-sender) })
+    )
+    (ok true)
+  )
+)
+
+(define-public (start-scheduled-session (slot-id uint) (subject (string-ascii 100)))
+  (let
+    (
+      (slot-data (unwrap! (map-get? availability-slots slot-id) err-slot-not-found))
+      (session-id (var-get next-session-id))
+    )
+    (asserts! (get reserved slot-data) err-unauthorized)
+    (asserts! (is-eq (some tx-sender) (get student slot-data)) err-unauthorized)
+    (asserts! (<= (get start-block slot-data) stacks-block-height) err-invalid-time-slot)
+    (try! (start-session (get tutor slot-data) subject))
+    (ok session-id)
   )
 )
