@@ -18,6 +18,10 @@
 (define-constant err-invalid-time-slot (err u301))
 (define-constant err-slot-not-found (err u302))
 
+(define-constant referral-bonus-rate u200)
+(define-constant err-self-referral (err u400))
+(define-constant err-referrer-not-found (err u401))
+
 (define-data-var next-slot-id uint u1)
 
 (define-constant err-badge-not-found (err u200))
@@ -401,5 +405,96 @@
     (asserts! (<= (get start-block slot-data) stacks-block-height) err-invalid-time-slot)
     (try! (start-session (get tutor slot-data) subject))
     (ok session-id)
+  )
+)
+
+(define-map tutor-referrals principal
+  {
+    referrer: (optional principal),
+    referral-count: uint,
+    referral-earnings: uint
+  }
+)
+
+(define-map referrer-network principal (list 100 principal))
+
+(define-read-only (get-referral-info (tutor principal))
+  (map-get? tutor-referrals tutor)
+)
+
+(define-read-only (get-referrer-network (referrer principal))
+  (default-to (list) (map-get? referrer-network referrer))
+)
+
+(define-public (register-tutor-with-referral 
+  (name (string-ascii 50)) 
+  (hourly-rate uint) 
+  (referrer (optional principal)))
+  (let
+    (
+      (tutor-data (map-get? tutors tx-sender))
+    )
+    (asserts! (is-none tutor-data) err-already-registered)
+    (asserts! (> hourly-rate u0) err-invalid-amount)
+    (match referrer
+      ref-principal
+      (begin
+        (asserts! (not (is-eq tx-sender ref-principal)) err-self-referral)
+        (asserts! (is-some (map-get? tutors ref-principal)) err-referrer-not-found)
+        (let
+          (
+            (ref-data (default-to 
+              { referrer: none, referral-count: u0, referral-earnings: u0 }
+              (map-get? tutor-referrals ref-principal)))
+            (ref-network (get-referrer-network ref-principal))
+          )
+          (map-set tutor-referrals ref-principal
+            (merge ref-data { referral-count: (+ (get referral-count ref-data) u1) })
+          )
+          (map-set referrer-network ref-principal
+            (unwrap-panic (as-max-len? (append ref-network tx-sender) u100))
+          )
+        )
+      )
+      true
+    )
+    (map-set tutors tx-sender
+      {
+        name: name,
+        hourly-rate: hourly-rate,
+        rating: u5000,
+        total-sessions: u0,
+        earnings: u0,
+        active: true
+      }
+    )
+    (map-set tutor-referrals tx-sender
+      { referrer: referrer, referral-count: u0, referral-earnings: u0 }
+    )
+    (ok true)
+  )
+)
+
+(define-private (process-referral-bonus (tutor principal) (session-earnings uint))
+  (match (map-get? tutor-referrals tutor)
+    referral-data
+    (match (get referrer referral-data)
+      referrer-principal
+      (let
+        (
+          (bonus-amount (/ (* session-earnings referral-bonus-rate) u10000))
+          (referrer-data (unwrap-panic (map-get? tutor-referrals referrer-principal)))
+        )
+        (try! (as-contract (stx-transfer? bonus-amount tx-sender referrer-principal)))
+        (map-set tutor-referrals referrer-principal
+          (merge referrer-data 
+            { referral-earnings: (+ (get referral-earnings referrer-data) bonus-amount) }
+          )
+        )
+        (ok true)
+      )
+      (ok false)
+    )
+    (ok false)
   )
 )
