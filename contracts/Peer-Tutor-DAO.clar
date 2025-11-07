@@ -498,3 +498,124 @@
     (ok false)
   )
 )
+
+
+(define-map bundle-templates uint
+  {
+    tutor: principal,
+    name: (string-ascii 50),
+    session-count: uint,
+    price-per-bundle: uint,
+    discount-rate: uint,
+    active: bool,
+    sold-count: uint
+  }
+)
+
+(define-map student-bundles { student: principal, bundle-id: uint }
+  {
+    sessions-remaining: uint,
+    purchased-at: uint,
+    expiry-block: uint
+  }
+)
+
+(define-data-var next-bundle-id uint u1)
+
+(define-constant err-bundle-not-found (err u500))
+(define-constant err-bundle-inactive (err u501))
+(define-constant err-no-sessions-remaining (err u502))
+(define-constant err-bundle-expired (err u503))
+
+(define-public (create-bundle 
+  (name (string-ascii 50))
+  (session-count uint)
+  (discount-rate uint))
+  (let
+    (
+      (bundle-id (var-get next-bundle-id))
+      (tutor-data (unwrap! (map-get? tutors tx-sender) err-not-found))
+      (price-per-bundle (/ (* (* (get hourly-rate tutor-data) session-count) (- u10000 discount-rate)) u10000))
+    )
+    (asserts! (get active tutor-data) err-unauthorized)
+    (asserts! (and (>= session-count u3) (<= session-count u50)) err-invalid-amount)
+    (asserts! (<= discount-rate u5000) err-invalid-amount)
+    (map-set bundle-templates bundle-id
+      {
+        tutor: tx-sender,
+        name: name,
+        session-count: session-count,
+        price-per-bundle: price-per-bundle,
+        discount-rate: discount-rate,
+        active: true,
+        sold-count: u0
+      }
+    )
+    (var-set next-bundle-id (+ bundle-id u1))
+    (ok bundle-id)
+  )
+)
+
+(define-public (toggle-bundle-status (bundle-id uint))
+  (let
+    (
+      (bundle-data (unwrap! (map-get? bundle-templates bundle-id) err-bundle-not-found))
+    )
+    (asserts! (is-eq tx-sender (get tutor bundle-data)) err-unauthorized)
+    (map-set bundle-templates bundle-id
+      (merge bundle-data { active: (not (get active bundle-data)) })
+    )
+    (ok (not (get active bundle-data)))
+  )
+)
+
+(define-public (purchase-bundle (bundle-id uint) (expiry-blocks uint))
+  (let
+    (
+      (bundle-data (unwrap! (map-get? bundle-templates bundle-id) err-bundle-not-found))
+      (student-balance (get-student-balance tx-sender))
+      (bundle-key { student: tx-sender, bundle-id: bundle-id })
+    )
+    (asserts! (get active bundle-data) err-bundle-inactive)
+    (asserts! (>= student-balance (get price-per-bundle bundle-data)) err-insufficient-funds)
+    (map-set student-balances tx-sender (- student-balance (get price-per-bundle bundle-data)))
+    (try! (as-contract (stx-transfer? (get price-per-bundle bundle-data) tx-sender (get tutor bundle-data))))
+    (map-set student-bundles bundle-key
+      {
+        sessions-remaining: (get session-count bundle-data),
+        purchased-at: stacks-block-height,
+        expiry-block: (+ stacks-block-height expiry-blocks)
+      }
+    )
+    (map-set bundle-templates bundle-id
+      (merge bundle-data { sold-count: (+ (get sold-count bundle-data) u1) })
+    )
+    (ok true)
+  )
+)
+
+(define-public (redeem-bundle-session (bundle-id uint) (tutor principal) (subject (string-ascii 100)))
+  (let
+    (
+      (bundle-key { student: tx-sender, bundle-id: bundle-id })
+      (student-bundle (unwrap! (map-get? student-bundles bundle-key) err-bundle-not-found))
+      (bundle-data (unwrap! (map-get? bundle-templates bundle-id) err-bundle-not-found))
+    )
+    (asserts! (is-eq tutor (get tutor bundle-data)) err-unauthorized)
+    (asserts! (> (get sessions-remaining student-bundle) u0) err-no-sessions-remaining)
+    (asserts! (<= stacks-block-height (get expiry-block student-bundle)) err-bundle-expired)
+    (map-set student-bundles bundle-key
+      (merge student-bundle { sessions-remaining: (- (get sessions-remaining student-bundle) u1) })
+    )
+    (try! (start-session tutor subject))
+    (ok true)
+  )
+)
+
+(define-read-only (get-bundle (bundle-id uint))
+  (map-get? bundle-templates bundle-id)
+)
+
+(define-read-only (get-student-bundle (student principal) (bundle-id uint))
+  (map-get? student-bundles { student: student, bundle-id: bundle-id })
+)
